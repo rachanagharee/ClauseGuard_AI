@@ -1,0 +1,22 @@
+# FastAPI REST API and its ASGI server
+fastapi==0.168.1
+uvicorn==0.58.0
+
+# Streamlit user interface
+streamlit==1.68.0
+
+# Read PDF and DOCX contract files
+pymupdf==2.2
+python-docx==1.2.0
+
+# Accept uploaded files through the API
+python-multipart==0.0.35
+
+# Work with the relational database
+sqlalchemy==2.1.10
+
+# Load local settings from a .env file
+python-dotenv==1.2.4
+
+# Run automated tests
+pytest==9.2.0
