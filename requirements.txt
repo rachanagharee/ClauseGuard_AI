@@ -20,3 +20,7 @@ python-dotenv==1.2.4
 
 # Run automated tests
 pytest==9.2.0
+
+# Prepare images and recognize text in OCR workflows
+Pillow==13.0.0
+pytesseract==0.3.13
