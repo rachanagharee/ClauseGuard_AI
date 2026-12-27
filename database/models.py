@@ -3,7 +3,15 @@
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -45,6 +53,12 @@ class Contract(Base):
         order_by="Clause.document_order",
     )
 
+    # A contract can also have risk findings linked to it.
+    risk_findings: Mapped[List["RiskFinding"]] = relationship(
+        back_populates="contract",
+        cascade="all, delete-orphan",
+    )
+
 
 class Clause(Base):
     """A clause extracted from a contract document."""
@@ -66,3 +80,62 @@ class Clause(Base):
 
     # Each clause points back to the contract it belongs to.
     contract: Mapped["Contract"] = relationship(back_populates="clauses")
+
+    # A clause can have multiple risk findings, but findings can omit a clause.
+    risk_findings: Mapped[List["RiskFinding"]] = relationship(
+        back_populates="clause",
+    )
+
+
+class RiskFinding(Base):
+    """A risk identified in a contract or one of its clauses."""
+
+    __tablename__ = "risk_findings"
+    __table_args__ = (
+        CheckConstraint(
+            "severity IN ('Low', 'Medium', 'High', 'Critical')",
+            name="ck_risk_finding_severity",
+        ),
+        CheckConstraint(
+            "status IN ('Open', 'Accepted', 'Resolved')",
+            name="ck_risk_finding_status",
+        ),
+        CheckConstraint(
+            "confidence IS NULL OR confidence BETWEEN 0.0 AND 1.0",
+            name="ck_risk_finding_confidence",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    contract_id: Mapped[int] = mapped_column(
+        ForeignKey("contracts.id"),
+        nullable=False,
+    )
+    clause_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("clauses.id"),
+        nullable=True,
+    )
+    risk_category: Mapped[str] = mapped_column(String, nullable=False)
+    severity: Mapped[str] = mapped_column(String, nullable=False)
+    risk_title: Mapped[str] = mapped_column(String, nullable=False)
+    risk_description: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    suggested_action: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String,
+        nullable=False,
+        default="Open",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    # Each finding is attached to its contract and may optionally reference a clause.
+    contract: Mapped["Contract"] = relationship(back_populates="risk_findings")
+    clause: Mapped[Optional["Clause"]] = relationship(
+        back_populates="risk_findings",
+    )
