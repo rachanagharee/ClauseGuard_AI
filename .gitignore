@@ -16,3 +16,8 @@ venv/
 # Contract files and generated processing output
 data/raw_contracts/
 data/processed/
+
+# Local SQLite databases
+*.db
+*.sqlite
+*.sqlite3
