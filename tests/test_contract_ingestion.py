@@ -1,5 +1,7 @@
 """Tests for DOCX and PDF ingestion into an isolated SQLite database."""
 
+from unittest.mock import Mock
+
 import pytest
 import pymupdf
 from docx import Document
@@ -207,8 +209,15 @@ def test_failed_clause_insert_rolls_back_contract_and_clauses(
 def test_ingests_digital_pdf_with_preamble_and_multiple_clauses(
     tmp_path,
     test_engine,
+    monkeypatch,
 ):
-    """Digital PDF text, metadata, preamble, and ordered clauses are saved."""
+    """Native text is saved for every page without calling OCR."""
+    ocr_mock = Mock()
+    monkeypatch.setattr(
+        contract_ingestion,
+        "extract_text_from_scanned_pdf",
+        ocr_mock,
+    )
     pdf_path = tmp_path / "agreement.pdf"
     _create_text_pdf(
         pdf_path,
@@ -222,6 +231,8 @@ def test_ingests_digital_pdf_with_preamble_and_multiple_clauses(
     )
 
     contract_id = contract_ingestion.ingest_contract(pdf_path)
+
+    ocr_mock.assert_not_called()
 
     with Session(test_engine) as session:
         contract = session.get(Contract, contract_id)
@@ -254,24 +265,39 @@ def test_ingests_digital_pdf_with_preamble_and_multiple_clauses(
 def test_pdf_without_extractable_text_raises_value_error_without_saving(
     tmp_path,
     test_engine,
+    monkeypatch,
 ):
-    """A textless PDF reports that it may need OCR and saves no records."""
+    """A PDF still empty after OCR raises an error and saves no records."""
+    ocr_mock = Mock(return_value=[{"page_number": 1, "text": ""}])
+    monkeypatch.setattr(
+        contract_ingestion,
+        "extract_text_from_scanned_pdf",
+        ocr_mock,
+    )
     pdf_path = tmp_path / "scanned.pdf"
     _create_text_pdf(pdf_path, [""])
 
     with pytest.raises(
         ValueError,
-        match="may be scanned.*OCR support will be handled separately",
+        match="No usable text could be extracted.*OCR",
     ):
         contract_ingestion.ingest_contract(pdf_path)
+
+    ocr_mock.assert_called_once_with(pdf_path)
 
     with Session(test_engine) as session:
         assert session.scalars(select(Contract)).all() == []
         assert session.scalars(select(Clause)).all() == []
 
 
-def test_ingests_uppercase_pdf_extension(tmp_path, test_engine):
+def test_ingests_uppercase_pdf_extension(tmp_path, test_engine, monkeypatch):
     """A PDF file with an uppercase extension is accepted."""
+    ocr_mock = Mock()
+    monkeypatch.setattr(
+        contract_ingestion,
+        "extract_text_from_scanned_pdf",
+        ocr_mock,
+    )
     pdf_path = tmp_path / "uppercase.PDF"
     _create_text_pdf(
         pdf_path,
@@ -279,6 +305,8 @@ def test_ingests_uppercase_pdf_extension(tmp_path, test_engine):
     )
 
     contract_id = contract_ingestion.ingest_contract(pdf_path)
+
+    ocr_mock.assert_not_called()
 
     with Session(test_engine) as session:
         contract = session.get(Contract, contract_id)
@@ -290,3 +318,177 @@ def test_ingests_uppercase_pdf_extension(tmp_path, test_engine):
         assert [clause.heading for clause in contract.clauses] == [
             "PAYMENT TERMS"
         ]
+
+
+def test_ingests_fully_scanned_pdf_using_ocr_once(
+    tmp_path,
+    test_engine,
+    monkeypatch,
+):
+    """OCR text is saved when every page has empty native text."""
+    ocr_pages = [
+        {
+            "page_number": 1,
+            "text": (
+                "Scanned introductory text.\n"
+                "1. PAYMENT TERMS\n"
+                "Payment is due."
+            ),
+        },
+        {
+            "page_number": 2,
+            "text": (
+                "2. TERMINATION\n"
+                "Either party may terminate."
+            ),
+        },
+    ]
+    ocr_mock = Mock(return_value=ocr_pages)
+    monkeypatch.setattr(
+        contract_ingestion,
+        "extract_text_from_scanned_pdf",
+        ocr_mock,
+    )
+    pdf_path = tmp_path / "scanned-multiple-pages.pdf"
+    _create_text_pdf(pdf_path, ["", ""])
+
+    contract_id = contract_ingestion.ingest_contract(pdf_path)
+
+    ocr_mock.assert_called_once_with(pdf_path)
+
+    with Session(test_engine) as session:
+        contract = session.get(Contract, contract_id)
+
+        assert contract is not None
+        assert contract.source_type == "scanned_pdf"
+        assert contract.preamble == "Scanned introductory text."
+        assert [clause.heading for clause in contract.clauses] == [
+            "PAYMENT TERMS",
+            "TERMINATION",
+        ]
+        assert [clause.text for clause in contract.clauses] == [
+            "Payment is due.",
+            "Either party may terminate.",
+        ]
+
+
+def test_mixed_pdf_uses_native_and_ocr_text_in_page_order(
+    tmp_path,
+    test_engine,
+    monkeypatch,
+):
+    """Native text wins on page one and OCR fills page two."""
+    ocr_mock = Mock(
+        return_value=[
+            {
+                "page_number": 1,
+                "text": "OCR version of page one that must not replace native text.",
+            },
+            {
+                "page_number": 2,
+                "text": "2. TERMINATION\nOCR text for page two.",
+            },
+        ]
+    )
+    monkeypatch.setattr(
+        contract_ingestion,
+        "extract_text_from_scanned_pdf",
+        ocr_mock,
+    )
+    pdf_path = tmp_path / "mixed.pdf"
+    _create_text_pdf(
+        pdf_path,
+        [
+            "Digital preamble.\n"
+            "1. PAYMENT TERMS\n"
+            "Native text from page one.",
+            "",
+        ],
+    )
+
+    contract_id = contract_ingestion.ingest_contract(pdf_path)
+
+    ocr_mock.assert_called_once_with(pdf_path)
+
+    with Session(test_engine) as session:
+        contract = session.get(Contract, contract_id)
+
+        assert contract is not None
+        assert contract.source_type == "scanned_pdf"
+        assert contract.preamble == "Digital preamble."
+        assert [clause.heading for clause in contract.clauses] == [
+            "PAYMENT TERMS",
+            "TERMINATION",
+        ]
+        assert [clause.text for clause in contract.clauses] == [
+            "Native text from page one.",
+            "OCR text for page two.",
+        ]
+        assert [clause.document_order for clause in contract.clauses] == [1, 2]
+        assert all(clause.page_number is None for clause in contract.clauses)
+        assert all(
+            clause.contract_id == contract.id for clause in contract.clauses
+        )
+
+
+def test_ocr_page_number_mismatch_raises_error_without_saving(
+    tmp_path,
+    test_engine,
+    monkeypatch,
+):
+    """OCR output with unexpected page numbers is rejected safely."""
+    ocr_mock = Mock(
+        return_value=[
+            {"page_number": 1, "text": "OCR page one."},
+            {"page_number": 3, "text": "Unexpected OCR page."},
+        ]
+    )
+    monkeypatch.setattr(
+        contract_ingestion,
+        "extract_text_from_scanned_pdf",
+        ocr_mock,
+    )
+    pdf_path = tmp_path / "mismatched-pages.pdf"
+    _create_text_pdf(pdf_path, ["", ""])
+
+    with pytest.raises(
+        ValueError,
+        match="OCR page numbers do not match native PDF page numbers",
+    ):
+        contract_ingestion.ingest_contract(pdf_path)
+
+    ocr_mock.assert_called_once_with(pdf_path)
+
+    with Session(test_engine) as session:
+        assert session.scalars(select(Contract)).all() == []
+        assert session.scalars(select(Clause)).all() == []
+
+
+def test_duplicate_ocr_page_numbers_are_rejected_without_saving(
+    tmp_path,
+    test_engine,
+    monkeypatch,
+):
+    """Duplicate OCR page numbers cannot be associated with PDF pages."""
+    ocr_mock = Mock(
+        return_value=[
+            {"page_number": 1, "text": "First OCR result."},
+            {"page_number": 1, "text": "Duplicate OCR result."},
+        ]
+    )
+    monkeypatch.setattr(
+        contract_ingestion,
+        "extract_text_from_scanned_pdf",
+        ocr_mock,
+    )
+    pdf_path = tmp_path / "duplicate-ocr-pages.pdf"
+    _create_text_pdf(pdf_path, [""])
+
+    with pytest.raises(ValueError, match="OCR returned duplicate page numbers"):
+        contract_ingestion.ingest_contract(pdf_path)
+
+    ocr_mock.assert_called_once_with(pdf_path)
+
+    with Session(test_engine) as session:
+        assert session.scalars(select(Contract)).all() == []
+        assert session.scalars(select(Clause)).all() == []

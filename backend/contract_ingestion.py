@@ -1,4 +1,4 @@
-"""Ingest DOCX and digital PDF contracts and save their content."""
+"""Ingest DOCX and PDF contracts and save their content."""
 
 import os
 from pathlib import Path
@@ -6,13 +6,14 @@ from pathlib import Path
 from backend.clause_extractor import extract_clauses
 from backend.document_parser import extract_text_from_pdf
 from backend.docx_parser import extract_text_from_docx
+from backend.ocr_parser import extract_text_from_scanned_pdf
 from backend.text_preprocessor import clean_extracted_text
 from database.db import SessionLocal
 from database.models import Clause, Contract
 
 
 def ingest_contract(file_path: str | os.PathLike[str]) -> int:
-    """Extract a DOCX or digital PDF, save it and its clauses, and return its ID."""
+    """Extract a DOCX or PDF, save it and its clauses, and return its ID."""
     # Convert strings and path-like values to a standard string path.
     try:
         path_string = os.fspath(file_path)
@@ -51,20 +52,78 @@ def ingest_contract(file_path: str | os.PathLike[str]) -> int:
         document_type = "docx"
         source_type = "docx"
     else:
-        # PDF pages are returned in order, so joining their text preserves order.
+        # First use native PDF text extraction, which is best for digital PDFs.
         extracted_pages = extract_text_from_pdf(path)
-        combined_text = "\n\n".join(page["text"] for page in extracted_pages)
         document_type = "pdf"
-        source_type = "digital_pdf"
+
+        # OCR is unnecessary when every page already has usable native text.
+        if all(page["text"].strip() for page in extracted_pages):
+            combined_text = "\n\n".join(
+                page["text"] for page in extracted_pages
+            )
+            source_type = "digital_pdf"
+        else:
+            # OCR processes the whole PDF; use its text only for empty native pages.
+            ocr_pages = extract_text_from_scanned_pdf(path)
+            native_page_numbers = [
+                page.get("page_number") for page in extracted_pages
+            ]
+
+            if any(
+                not isinstance(page_number, int) or isinstance(page_number, bool)
+                for page_number in native_page_numbers
+            ):
+                raise ValueError(
+                    "Native PDF extraction returned invalid page numbers; "
+                    "cannot safely match OCR pages."
+                )
+            if len(set(native_page_numbers)) != len(native_page_numbers):
+                raise ValueError(
+                    "Native PDF extraction returned duplicate page numbers; "
+                    "cannot safely match OCR pages."
+                )
+
+            ocr_text_by_page = {}
+            for page in ocr_pages:
+                page_number = page.get("page_number")
+                if (
+                    not isinstance(page_number, int)
+                    or isinstance(page_number, bool)
+                ):
+                    raise ValueError(
+                        "OCR returned an invalid page number; "
+                        "cannot safely match OCR pages."
+                    )
+                if page_number in ocr_text_by_page:
+                    raise ValueError(
+                        "OCR returned duplicate page numbers; "
+                        "cannot safely match OCR pages."
+                    )
+                ocr_text_by_page[page_number] = page["text"]
+
+            if set(ocr_text_by_page) != set(native_page_numbers):
+                raise ValueError(
+                    "OCR page numbers do not match native PDF page numbers; "
+                    "cannot safely combine the pages."
+                )
+
+            # Follow native page order and prefer native text when it is present.
+            combined_text = "\n\n".join(
+                page["text"]
+                if page["text"].strip()
+                else ocr_text_by_page[page["page_number"]]
+                for page in extracted_pages
+            )
+            source_type = "scanned_pdf"
 
     # Clean the complete document before looking for numbered clause headings.
     cleaned_text = clean_extracted_text(combined_text)
 
-    # Native PDF extraction cannot read scanned pages; OCR support is separate.
+    # Do not save a contract if neither native extraction nor OCR found text.
     if file_extension == ".pdf" and not cleaned_text:
         raise ValueError(
-            "No usable text could be extracted from the PDF. It may be scanned; "
-            "OCR support will be handled separately."
+            "No usable text could be extracted from the PDF, even after OCR "
+            "when needed."
         )
 
     extracted_sections = extract_clauses(cleaned_text)
@@ -86,7 +145,7 @@ def ingest_contract(file_path: str | os.PathLike[str]) -> int:
         if section["type"] != "clause":
             continue
 
-        # DOCX parsing does not provide page numbers, so leave them unset.
+        # Clause extraction does not preserve source-page locations yet.
         clause_records.append(
             Clause(
                 clause_index=section["clause_index"],
