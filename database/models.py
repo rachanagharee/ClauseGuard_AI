@@ -30,6 +30,8 @@ class Contract(Base):
     document_name: Mapped[str] = mapped_column(String, nullable=False)
     document_type: Mapped[str] = mapped_column(String, nullable=False)
     source_type: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # Stores introductory document text before the numbered clauses.
+    preamble: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
