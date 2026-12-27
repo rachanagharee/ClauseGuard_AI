@@ -175,3 +175,38 @@ def test_deleting_contract_deletes_its_clauses(session):
 
     remaining_clauses = session.scalars(select(Clause)).all()
     assert remaining_clauses == []
+
+
+def test_contract_preamble_is_preserved_when_saved(session):
+    """A preamble string is stored and retrieved from the database."""
+    expected_preamble = "This agreement is made by the parties."
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+        preamble=expected_preamble,
+    )
+    session.add(contract)
+    session.commit()
+    contract_id = contract.id
+
+    session.expire_all()
+    saved_contract = session.get(Contract, contract_id)
+
+    assert saved_contract.preamble == expected_preamble
+
+
+def test_contract_preamble_can_be_none(session):
+    """A contract can be saved and retrieved with no preamble."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+        preamble=None,
+    )
+    session.add(contract)
+    session.commit()
+    contract_id = contract.id
+
+    session.expire_all()
+    saved_contract = session.get(Contract, contract_id)
+
+    assert saved_contract.preamble is None
