@@ -1,6 +1,7 @@
-"""Tests for ingesting DOCX contracts into an isolated SQLite database."""
+"""Tests for DOCX and PDF ingestion into an isolated SQLite database."""
 
 import pytest
+import pymupdf
 from docx import Document
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import IntegrityError
@@ -37,6 +38,21 @@ def _create_docx(docx_path, paragraphs):
         document.add_paragraph(paragraph)
     document.save(docx_path)
     return docx_path
+
+
+def _create_text_pdf(pdf_path, page_texts):
+    """Create a real PDF with the supplied text on each page."""
+    pdf = pymupdf.open()
+    try:
+        for page_text in page_texts:
+            page = pdf.new_page()
+            if page_text:
+                page.insert_text((72, 72), page_text)
+        pdf.save(str(pdf_path))
+    finally:
+        pdf.close()
+
+    return pdf_path
 
 
 def test_ingests_docx_with_preamble_and_multiple_clauses(tmp_path, test_engine):
@@ -150,10 +166,13 @@ def test_directory_path_raises_is_a_directory_error(tmp_path, test_engine):
 
 def test_unsupported_file_extension_raises_value_error(tmp_path, test_engine):
     """An existing file with an unsupported extension is rejected."""
-    unsupported_path = tmp_path / "agreement.pdf"
-    unsupported_path.write_text("Not a DOCX file.", encoding="utf-8")
+    unsupported_path = tmp_path / "agreement.txt"
+    unsupported_path.write_text("Not a supported contract file.", encoding="utf-8")
 
-    with pytest.raises(ValueError, match="only .docx files are supported"):
+    with pytest.raises(
+        ValueError,
+        match="only .docx and .pdf files are supported",
+    ):
         contract_ingestion.ingest_contract(unsupported_path)
 
 
@@ -183,3 +202,91 @@ def test_failed_clause_insert_rolls_back_contract_and_clauses(
     with Session(test_engine) as session:
         assert session.scalars(select(Contract)).all() == []
         assert session.scalars(select(Clause)).all() == []
+
+
+def test_ingests_digital_pdf_with_preamble_and_multiple_clauses(
+    tmp_path,
+    test_engine,
+):
+    """Digital PDF text, metadata, preamble, and ordered clauses are saved."""
+    pdf_path = tmp_path / "agreement.pdf"
+    _create_text_pdf(
+        pdf_path,
+        [
+            "This agreement is made by the parties.\n"
+            "1. PAYMENT TERMS\n"
+            "Payment is due within 30 days.",
+            "2. TERMINATION\n"
+            "Either party may terminate with written notice.",
+        ],
+    )
+
+    contract_id = contract_ingestion.ingest_contract(pdf_path)
+
+    with Session(test_engine) as session:
+        contract = session.get(Contract, contract_id)
+
+        assert contract is not None
+        assert contract.document_name == "agreement.pdf"
+        assert contract.document_type == "pdf"
+        assert contract.source_type == "digital_pdf"
+        assert contract.preamble == "This agreement is made by the parties."
+
+        clauses = contract.clauses
+        assert [clause.clause_index for clause in clauses] == [1, 2]
+        assert [clause.section_number for clause in clauses] == ["1", "2"]
+        assert [clause.heading for clause in clauses] == [
+            "PAYMENT TERMS",
+            "TERMINATION",
+        ]
+        assert [clause.document_order for clause in clauses] == [1, 2]
+        assert [clause.text for clause in clauses] == [
+            "Payment is due within 30 days.",
+            "Either party may terminate with written notice.",
+        ]
+
+        for clause in clauses:
+            assert clause.contract_id == contract.id
+            assert clause.contract.id == contract.id
+            assert clause.page_number is None
+
+
+def test_pdf_without_extractable_text_raises_value_error_without_saving(
+    tmp_path,
+    test_engine,
+):
+    """A textless PDF reports that it may need OCR and saves no records."""
+    pdf_path = tmp_path / "scanned.pdf"
+    _create_text_pdf(pdf_path, [""])
+
+    with pytest.raises(
+        ValueError,
+        match="may be scanned.*OCR support will be handled separately",
+    ):
+        contract_ingestion.ingest_contract(pdf_path)
+
+    with Session(test_engine) as session:
+        assert session.scalars(select(Contract)).all() == []
+        assert session.scalars(select(Clause)).all() == []
+
+
+def test_ingests_uppercase_pdf_extension(tmp_path, test_engine):
+    """A PDF file with an uppercase extension is accepted."""
+    pdf_path = tmp_path / "uppercase.PDF"
+    _create_text_pdf(
+        pdf_path,
+        ["1. PAYMENT TERMS\nPayment is due."],
+    )
+
+    contract_id = contract_ingestion.ingest_contract(pdf_path)
+
+    with Session(test_engine) as session:
+        contract = session.get(Contract, contract_id)
+
+        assert contract is not None
+        assert contract.document_name == "uppercase.PDF"
+        assert contract.document_type == "pdf"
+        assert contract.source_type == "digital_pdf"
+        assert [clause.heading for clause in contract.clauses] == [
+            "PAYMENT TERMS"
+        ]

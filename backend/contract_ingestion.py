@@ -1,9 +1,10 @@
-"""Ingest DOCX contracts and save their preamble and clauses."""
+"""Ingest DOCX and digital PDF contracts and save their content."""
 
 import os
 from pathlib import Path
 
 from backend.clause_extractor import extract_clauses
+from backend.document_parser import extract_text_from_pdf
 from backend.docx_parser import extract_text_from_docx
 from backend.text_preprocessor import clean_extracted_text
 from database.db import SessionLocal
@@ -11,7 +12,7 @@ from database.models import Clause, Contract
 
 
 def ingest_contract(file_path: str | os.PathLike[str]) -> int:
-    """Extract a DOCX contract, save it and its clauses, and return its ID."""
+    """Extract a DOCX or digital PDF, save it and its clauses, and return its ID."""
     # Convert strings and path-like values to a standard string path.
     try:
         path_string = os.fspath(file_path)
@@ -36,19 +37,36 @@ def ingest_contract(file_path: str | os.PathLike[str]) -> int:
     if not path.is_file():
         raise ValueError("Contract path must point to a file: {}".format(path))
 
-    # The DOCX parser is the only parser used in this first ingestion step.
-    if path.suffix.lower() != ".docx":
+    file_extension = path.suffix.lower()
+    if file_extension not in (".docx", ".pdf"):
         raise ValueError(
-            "Unsupported file extension {!r}; only .docx files are supported."
+            "Unsupported file extension {!r}; only .docx and .pdf files are supported."
             .format(path.suffix)
         )
 
-    # Keep paragraph and table text in the order returned by the DOCX parser.
-    extracted_blocks = extract_text_from_docx(path)
-    combined_text = "\n\n".join(block["text"] for block in extracted_blocks)
+    if file_extension == ".docx":
+        # Keep paragraph and table text in the DOCX parser's original order.
+        extracted_blocks = extract_text_from_docx(path)
+        combined_text = "\n\n".join(block["text"] for block in extracted_blocks)
+        document_type = "docx"
+        source_type = "docx"
+    else:
+        # PDF pages are returned in order, so joining their text preserves order.
+        extracted_pages = extract_text_from_pdf(path)
+        combined_text = "\n\n".join(page["text"] for page in extracted_pages)
+        document_type = "pdf"
+        source_type = "digital_pdf"
 
-    # Clean the complete text before looking for numbered clause headings.
+    # Clean the complete document before looking for numbered clause headings.
     cleaned_text = clean_extracted_text(combined_text)
+
+    # Native PDF extraction cannot read scanned pages; OCR support is separate.
+    if file_extension == ".pdf" and not cleaned_text:
+        raise ValueError(
+            "No usable text could be extracted from the PDF. It may be scanned; "
+            "OCR support will be handled separately."
+        )
+
     extracted_sections = extract_clauses(cleaned_text)
 
     # Keep introductory text separately; whitespace-only preambles are empty.
@@ -83,8 +101,8 @@ def ingest_contract(file_path: str | os.PathLike[str]) -> int:
     # Attach clauses through the relationship so SQLAlchemy links their contract.
     contract = Contract(
         document_name=path.name,
-        document_type="docx",
-        source_type="docx",
+        document_type=document_type,
+        source_type=source_type,
         preamble=preamble,
         clauses=clause_records,
     )
