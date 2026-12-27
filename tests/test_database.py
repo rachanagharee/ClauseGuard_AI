@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from database.db import Base
-from database.models import Clause, Contract
+from database.models import Clause, Contract, RiskFinding
 
 
 @pytest.fixture
@@ -21,6 +21,19 @@ def session():
         yield test_session
 
     test_engine.dispose()
+
+
+def _new_risk_finding(contract, clause=None, **overrides):
+    """Build a finding with valid required values that a test can override."""
+    values = {
+        "risk_category": "Payment",
+        "severity": "Medium",
+        "risk_title": "Late payment risk",
+        "risk_description": "Payment may be made after the due date.",
+        "reason": "The agreement gives a short payment period.",
+    }
+    values.update(overrides)
+    return RiskFinding(contract=contract, clause=clause, **values)
 
 
 def test_contract_can_be_created(session):
@@ -210,3 +223,207 @@ def test_contract_preamble_can_be_none(session):
     saved_contract = session.get(Contract, contract_id)
 
     assert saved_contract.preamble is None
+
+
+def test_risk_finding_can_link_to_contract_and_clause(session):
+    """A risk finding can reference both its contract and its clause."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    clause = Clause(
+        contract=contract,
+        clause_index=1,
+        text="Payment is due.",
+        document_order=1,
+    )
+    finding = _new_risk_finding(contract, clause)
+    session.add(contract)
+    session.add(finding)
+    session.commit()
+    finding_id = finding.id
+    contract_id = contract.id
+    clause_id = clause.id
+
+    session.expire_all()
+    saved_finding = session.get(RiskFinding, finding_id)
+
+    assert saved_finding.contract_id == contract_id
+    assert saved_finding.clause_id == clause_id
+    assert saved_finding.contract.id == contract_id
+    assert saved_finding.clause.id == clause_id
+
+
+def test_multiple_risk_findings_can_belong_to_one_clause(session):
+    """A clause can have more than one associated risk finding."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    clause = Clause(
+        contract=contract,
+        clause_index=1,
+        text="Payment is due.",
+        document_order=1,
+    )
+    first_finding = _new_risk_finding(
+        contract,
+        clause,
+        risk_title="Late payment risk",
+    )
+    second_finding = _new_risk_finding(
+        contract,
+        clause,
+        risk_title="Unclear payment method",
+    )
+    session.add_all([contract, first_finding, second_finding])
+    session.commit()
+    clause_id = clause.id
+
+    session.expire_all()
+    saved_clause = session.get(Clause, clause_id)
+
+    assert {
+        finding.risk_title for finding in saved_clause.risk_findings
+    } == {
+        "Late payment risk",
+        "Unclear payment method",
+    }
+
+
+def test_risk_finding_can_be_created_without_a_clause(session):
+    """A contract-level finding can have no associated clause."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract)
+    session.add(finding)
+    session.commit()
+    finding_id = finding.id
+
+    session.expire_all()
+    saved_finding = session.get(RiskFinding, finding_id)
+
+    assert saved_finding.clause_id is None
+    assert saved_finding.clause is None
+
+
+def test_risk_finding_status_defaults_to_open(session):
+    """A new finding gets the default Open status."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract)
+    session.add(finding)
+    session.commit()
+    finding_id = finding.id
+
+    session.expire_all()
+    saved_finding = session.get(RiskFinding, finding_id)
+
+    assert saved_finding.status == "Open"
+
+
+def test_invalid_risk_finding_severity_is_rejected(session):
+    """The database rejects severity values outside the allowed set."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract, severity="Urgent")
+    session.add(finding)
+
+    with pytest.raises(IntegrityError):
+        session.commit()
+
+
+def test_invalid_risk_finding_status_is_rejected(session):
+    """The database rejects status values outside the allowed set."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract, status="Closed")
+    session.add(finding)
+
+    with pytest.raises(IntegrityError):
+        session.commit()
+
+
+def test_confidence_below_zero_is_rejected(session):
+    """A confidence value below zero violates the database constraint."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract, confidence=-0.01)
+    session.add(finding)
+
+    with pytest.raises(IntegrityError):
+        session.commit()
+
+
+def test_confidence_above_one_is_rejected(session):
+    """A confidence value above one violates the database constraint."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract, confidence=1.01)
+    session.add(finding)
+
+    with pytest.raises(IntegrityError):
+        session.commit()
+
+
+@pytest.mark.parametrize("confidence", [0.0, 1.0])
+def test_confidence_boundary_values_are_accepted(session, confidence):
+    """Confidence values at zero and one are valid."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract, confidence=confidence)
+    session.add(finding)
+    session.commit()
+    finding_id = finding.id
+
+    session.expire_all()
+    saved_finding = session.get(RiskFinding, finding_id)
+
+    assert saved_finding.confidence == confidence
+
+
+def test_null_confidence_is_accepted(session):
+    """Confidence can be omitted when it is not known."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract, confidence=None)
+    session.add(finding)
+    session.commit()
+    finding_id = finding.id
+
+    session.expire_all()
+    saved_finding = session.get(RiskFinding, finding_id)
+
+    assert saved_finding.confidence is None
+
+
+def test_deleting_contract_deletes_associated_risk_findings(session):
+    """Deleting a contract also deletes its risk findings."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract)
+    session.add(finding)
+    session.commit()
+
+    session.delete(contract)
+    session.commit()
+
+    assert session.scalars(select(RiskFinding)).all() == []
