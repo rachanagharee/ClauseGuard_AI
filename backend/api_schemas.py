@@ -1,9 +1,9 @@
 """Pydantic response schemas for risk analysis API results."""
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 
 class RiskFindingResponse(BaseModel):
@@ -41,3 +41,21 @@ class RiskListResponse(BaseModel):
     contract_id: int
     total_risks: int
     findings: list[RiskFindingResponse]
+
+
+class RiskUpdateRequest(BaseModel):
+    """Fields users may update on a saved risk finding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Optional[Literal["Open", "Accepted", "Resolved"]] = None
+    suggested_action: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_update_fields(self) -> "RiskUpdateRequest":
+        """Require at least one editable field and reject null status."""
+        if not self.model_fields_set:
+            raise ValueError("At least one update field must be provided.")
+        if "status" in self.model_fields_set and self.status is None:
+            raise ValueError("Status cannot be null.")
+        return self
