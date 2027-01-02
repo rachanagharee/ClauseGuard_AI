@@ -139,3 +139,51 @@ class RiskFinding(Base):
     clause: Mapped[Optional["Clause"]] = relationship(
         back_populates="risk_findings",
     )
+    history_records: Mapped[List["RiskFindingHistory"]] = relationship(
+        back_populates="risk_finding",
+        cascade="save-update, merge",
+        order_by="RiskFindingHistory.changed_at, RiskFindingHistory.id",
+    )
+
+
+class RiskFindingHistory(Base):
+    """An append-only record of a user change to a risk finding."""
+
+    __tablename__ = "risk_finding_history"
+    __table_args__ = (
+        CheckConstraint(
+            "previous_status IN ('Open', 'Accepted', 'Resolved')",
+            name="ck_risk_finding_history_previous_status",
+        ),
+        CheckConstraint(
+            "new_status IN ('Open', 'Accepted', 'Resolved')",
+            name="ck_risk_finding_history_new_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    risk_id: Mapped[int] = mapped_column(
+        ForeignKey("risk_findings.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    previous_status: Mapped[str] = mapped_column(String, nullable=False)
+    new_status: Mapped[str] = mapped_column(String, nullable=False)
+    previous_suggested_action: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    new_suggested_action: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    actor_id: Mapped[str] = mapped_column(String, nullable=False)
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    risk_finding: Mapped["RiskFinding"] = relationship(
+        back_populates="history_records",
+    )

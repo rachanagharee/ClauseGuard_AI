@@ -1,9 +1,9 @@
 """Pydantic response schemas for risk analysis API results."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 
 class RiskFindingResponse(BaseModel):
@@ -59,3 +59,34 @@ class RiskUpdateRequest(BaseModel):
         if "status" in self.model_fields_set and self.status is None:
             raise ValueError("Status cannot be null.")
         return self
+
+
+class RiskFindingHistoryResponse(BaseModel):
+    """One saved audit entry for a risk finding."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    risk_id: int
+    previous_status: str
+    new_status: str
+    previous_suggested_action: Optional[str]
+    new_suggested_action: Optional[str]
+    actor_id: str
+    changed_at: datetime
+
+    @field_validator("changed_at")
+    @classmethod
+    def normalize_changed_at_to_utc(cls, value: datetime) -> datetime:
+        """Restore UTC tzinfo lost by SQLite's timezone-naive datetime storage."""
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+
+class RiskHistoryResponse(BaseModel):
+    """Chronological audit history for one risk finding."""
+
+    risk_id: int
+    total_changes: int
+    history: list[RiskFindingHistoryResponse]
