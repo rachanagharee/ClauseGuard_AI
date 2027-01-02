@@ -267,3 +267,166 @@ def test_list_risks_rejects_non_integer_contract_id(client):
     response = client.get("/api/contracts/not-an-integer/risks")
 
     assert response.status_code == 422
+
+
+def test_update_risk_status_only(client, risk_database):
+    """Updating status leaves the suggested action unchanged."""
+    response = client.patch(
+        "/api/risks/17",
+        json={"status": "Accepted"},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["id"] == 17
+    assert result["status"] == "Accepted"
+    assert result["suggested_action"] is None
+
+
+def test_update_risk_suggested_action_only(client, risk_database):
+    """Updating suggested action leaves the status unchanged."""
+    response = client.patch(
+        "/api/risks/17",
+        json={"suggested_action": "Review the liability cap."},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["id"] == 17
+    assert result["status"] == "Open"
+    assert result["suggested_action"] == "Review the liability cap."
+
+
+def test_update_risk_status_and_suggested_action_together(client, risk_database):
+    """Both editable fields can be changed in one request."""
+    response = client.patch(
+        "/api/risks/17",
+        json={
+            "status": "Accepted",
+            "suggested_action": "Discuss a liability cap.",
+        },
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "Accepted"
+    assert result["suggested_action"] == "Discuss a liability cap."
+
+
+def test_update_risk_can_clear_suggested_action(client, risk_database):
+    """A null suggested action clears the optional field."""
+    initial_response = client.patch(
+        "/api/risks/17",
+        json={"suggested_action": "Existing action."},
+    )
+    assert initial_response.status_code == 200
+
+    response = client.patch(
+        "/api/risks/17",
+        json={"suggested_action": None},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["suggested_action"] is None
+
+
+def test_update_risk_reopens_resolved_finding(client, risk_database):
+    """A resolved finding can be changed back to Open."""
+    response = client.patch(
+        "/api/risks/19",
+        json={"status": "Open"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "Open"
+
+
+def test_update_risk_returns_not_found_for_missing_id(client, risk_database):
+    """Updating an unknown risk ID returns 404."""
+    response = client.patch(
+        "/api/risks/999",
+        json={"status": "Accepted"},
+    )
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "detail": "Risk finding with ID 999 does not exist."
+    }
+
+
+def test_update_risk_rejects_invalid_status(client, risk_database):
+    """Status values outside the supported set return 422."""
+    response = client.patch(
+        "/api/risks/17",
+        json={"status": "Closed"},
+    )
+
+    assert response.status_code == 422
+
+
+def test_update_risk_rejects_null_status(client, risk_database):
+    """Status cannot be cleared with null."""
+    response = client.patch(
+        "/api/risks/17",
+        json={"status": None},
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("risk_title", "Client-edited title", "High risk"),
+        (
+            "risk_description",
+            "Client-edited description",
+            "High severity finding.",
+        ),
+        ("severity", "Low", "High"),
+        ("confidence", 0.1, None),
+        ("evidence", "Client-edited evidence", None),
+        ("reason", "Client-edited reason", "A reason."),
+    ],
+)
+def test_update_risk_rejects_unexpected_ai_generated_fields(
+    client,
+    risk_database,
+    field,
+    value,
+    expected,
+):
+    """AI-generated fields cannot be included in an update request."""
+    updates = {"status": "Accepted", field: value}
+    response = client.patch(
+        "/api/risks/17",
+        json=updates,
+    )
+
+    assert response.status_code == 422
+
+    unchanged_response = client.get("/api/contracts/42/risks")
+    unchanged = next(
+        finding
+        for finding in unchanged_response.json()["findings"]
+        if finding["id"] == 17
+    )
+    assert unchanged[field] == expected
+    assert unchanged["status"] == "Open"
+
+
+def test_update_risk_rejects_empty_patch(client, risk_database):
+    """A PATCH request must include at least one editable field."""
+    response = client.patch("/api/risks/17", json={})
+
+    assert response.status_code == 422
+
+
+def test_update_risk_rejects_non_integer_id(client):
+    """FastAPI rejects a non-integer risk ID in the path."""
+    response = client.patch(
+        "/api/risks/not-an-integer",
+        json={"status": "Accepted"},
+    )
+
+    assert response.status_code == 422

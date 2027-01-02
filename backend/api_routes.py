@@ -5,7 +5,12 @@ from typing import Literal, Optional
 from fastapi import APIRouter, HTTPException
 from sqlalchemy import select
 
-from backend.api_schemas import RiskAnalysisResponse, RiskListResponse
+from backend.api_schemas import (
+    RiskAnalysisResponse,
+    RiskFindingResponse,
+    RiskListResponse,
+    RiskUpdateRequest,
+)
 from backend.risk_detector import analyze_contract_risks
 from database.db import SessionLocal
 from database.models import Contract, RiskFinding
@@ -69,5 +74,35 @@ def list_contract_risks(
             total_risks=len(findings),
             findings=findings,
         )
+    finally:
+        session.close()
+
+
+@router.patch(
+    "/api/risks/{risk_id}",
+    response_model=RiskFindingResponse,
+)
+def update_risk(
+    risk_id: int,
+    updates: RiskUpdateRequest,
+) -> RiskFindingResponse:
+    """Update a finding's status and/or suggested action."""
+    session = SessionLocal()
+    try:
+        finding = session.get(RiskFinding, risk_id)
+        if finding is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Risk finding with ID {risk_id} does not exist.",
+            )
+
+        if updates.status is not None:
+            finding.status = updates.status
+        if "suggested_action" in updates.model_fields_set:
+            finding.suggested_action = updates.suggested_action
+
+        session.commit()
+        session.refresh(finding)
+        return RiskFindingResponse.model_validate(finding)
     finally:
         session.close()
