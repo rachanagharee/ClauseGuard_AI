@@ -6,7 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -430,3 +431,203 @@ def test_update_risk_rejects_non_integer_id(client):
     )
 
     assert response.status_code == 422
+
+
+def test_update_risk_records_status_change_and_actor_timestamp(
+    client,
+    risk_database,
+):
+    """A changed status creates an audit entry with actor and UTC time."""
+    before_update = datetime.now(timezone.utc)
+    response = client.patch(
+        "/api/risks/17",
+        json={"status": "Accepted"},
+        headers={"X-Actor-ID": "reviewer-42"},
+    )
+    after_update = datetime.now(timezone.utc)
+
+    assert response.status_code == 200
+    history_response = client.get("/api/risks/17/history")
+
+    assert history_response.status_code == 200
+    result = history_response.json()
+    assert result["risk_id"] == 17
+    assert result["total_changes"] == 1
+    entry = result["history"][0]
+    assert entry["previous_status"] == "Open"
+    assert entry["new_status"] == "Accepted"
+    assert entry["previous_suggested_action"] is None
+    assert entry["new_suggested_action"] is None
+    assert entry["actor_id"] == "reviewer-42"
+
+    changed_at = datetime.fromisoformat(
+        entry["changed_at"].replace("Z", "+00:00")
+    )
+    assert changed_at.tzinfo == timezone.utc
+    assert before_update <= changed_at <= after_update
+
+
+def test_update_risk_records_suggested_action_only(client, risk_database):
+    """An action-only update preserves status in the audit snapshot."""
+    response = client.patch(
+        "/api/risks/17",
+        json={"suggested_action": "Review the liability cap."},
+    )
+
+    assert response.status_code == 200
+    entry = client.get("/api/risks/17/history").json()["history"][0]
+    assert entry["previous_status"] == "Open"
+    assert entry["new_status"] == "Open"
+    assert entry["previous_suggested_action"] is None
+    assert entry["new_suggested_action"] == "Review the liability cap."
+    assert entry["actor_id"] == "anonymous"
+
+
+def test_update_risk_records_both_changed_fields_in_one_entry(
+    client,
+    risk_database,
+):
+    """Changing both editable fields creates one complete audit snapshot."""
+    response = client.patch(
+        "/api/risks/17",
+        json={
+            "status": "Accepted",
+            "suggested_action": "Review the liability cap.",
+        },
+    )
+
+    assert response.status_code == 200
+    result = client.get("/api/risks/17/history").json()
+    assert result["total_changes"] == 1
+    assert result["history"][0]["previous_status"] == "Open"
+    assert result["history"][0]["new_status"] == "Accepted"
+    assert result["history"][0]["previous_suggested_action"] is None
+    assert (
+        result["history"][0]["new_suggested_action"]
+        == "Review the liability cap."
+    )
+
+
+def test_no_op_risk_update_does_not_create_history(client, risk_database):
+    """Submitting the existing values does not append an audit entry."""
+    response = client.patch(
+        "/api/risks/17",
+        json={"status": "Open", "suggested_action": None},
+    )
+
+    assert response.status_code == 200
+    history = client.get("/api/risks/17/history").json()
+    assert history == {
+        "risk_id": 17,
+        "total_changes": 0,
+        "history": [],
+    }
+
+
+def test_failed_audit_insert_rolls_back_risk_update(client, risk_database):
+    """A failed audit insert leaves the risk's original status unchanged."""
+    with risk_database() as session:
+        session.execute(
+            text(
+                """
+                CREATE TRIGGER reject_risk_history_insert
+                BEFORE INSERT ON risk_finding_history
+                BEGIN
+                    SELECT RAISE(ABORT, 'audit insert failed');
+                END
+                """
+            )
+        )
+        session.commit()
+
+    with pytest.raises(IntegrityError):
+        client.patch(
+            "/api/risks/17",
+            json={"status": "Accepted"},
+        )
+
+    with risk_database() as session:
+        finding = session.get(RiskFinding, 17)
+        assert finding.status == "Open"
+        assert finding.history_records == []
+
+
+def test_multiple_risk_updates_preserve_chronological_history(
+    client,
+    risk_database,
+):
+    """Every actual update is retained and returned in chronological order."""
+    first_update = client.patch(
+        "/api/risks/17",
+        json={"status": "Accepted"},
+        headers={"X-Actor-ID": "first-reviewer"},
+    )
+    second_update = client.patch(
+        "/api/risks/17",
+        json={"suggested_action": "Review clause 4."},
+        headers={"X-Actor-ID": "second-reviewer"},
+    )
+    third_update = client.patch(
+        "/api/risks/17",
+        json={"status": "Resolved"},
+        headers={"X-Actor-ID": "third-reviewer"},
+    )
+
+    assert [
+        first_update.status_code,
+        second_update.status_code,
+        third_update.status_code,
+    ] == [200, 200, 200]
+
+    result = client.get("/api/risks/17/history").json()
+    assert result["total_changes"] == 3
+    assert [entry["new_status"] for entry in result["history"]] == [
+        "Accepted",
+        "Accepted",
+        "Resolved",
+    ]
+    assert [
+        entry["new_suggested_action"] for entry in result["history"]
+    ] == [
+        None,
+        "Review clause 4.",
+        "Review clause 4.",
+    ]
+    assert [entry["previous_status"] for entry in result["history"]] == [
+        "Open",
+        "Accepted",
+        "Accepted",
+    ]
+    assert [
+        entry["previous_suggested_action"] for entry in result["history"]
+    ] == [
+        None,
+        None,
+        "Review clause 4.",
+    ]
+    assert [entry["actor_id"] for entry in result["history"]] == [
+        "first-reviewer",
+        "second-reviewer",
+        "third-reviewer",
+    ]
+    assert [
+        entry["id"] for entry in result["history"]
+    ] == sorted(entry["id"] for entry in result["history"])
+    changed_at_values = [
+        datetime.fromisoformat(entry["changed_at"].replace("Z", "+00:00"))
+        for entry in result["history"]
+    ]
+    assert changed_at_values == sorted(changed_at_values)
+
+
+def test_risk_history_returns_not_found_for_missing_risk(
+    client,
+    risk_database,
+):
+    """History retrieval for an unknown risk ID returns 404."""
+    response = client.get("/api/risks/999/history")
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "detail": "Risk finding with ID 999 does not exist."
+    }

@@ -1,12 +1,25 @@
 """Tests for the SQLAlchemy contract and clause models."""
 
+import sqlite3
+from datetime import datetime, timezone
+
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import URL, create_engine, delete, event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
-from database.db import Base
-from database.models import Clause, Contract, RiskFinding
+from database.db import (
+    Base,
+    _enable_sqlite_foreign_keys,
+    engine as application_engine,
+)
+from database.migrate_add_risk_history import migrate_add_risk_history
+from database.models import (
+    Clause,
+    Contract,
+    RiskFinding,
+    RiskFindingHistory,
+)
 
 
 @pytest.fixture
@@ -14,6 +27,7 @@ def session():
     """Provide a fresh in-memory database session for each test."""
     # This engine exists only for the current test and does not use the app DB.
     test_engine = create_engine("sqlite:///:memory:")
+    event.listen(test_engine, "connect", _enable_sqlite_foreign_keys)
     Base.metadata.create_all(bind=test_engine)
     TestSession = sessionmaker(bind=test_engine)
 
@@ -427,3 +441,159 @@ def test_deleting_contract_deletes_associated_risk_findings(session):
     session.commit()
 
     assert session.scalars(select(RiskFinding)).all() == []
+
+
+def test_risk_finding_has_ordered_audit_history(session):
+    """A risk finding can retain multiple audit entries in chronological order."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract)
+    earlier = RiskFindingHistory(
+        risk_finding=finding,
+        previous_status="Open",
+        new_status="Accepted",
+        previous_suggested_action=None,
+        new_suggested_action=None,
+        actor_id="reviewer-1",
+        changed_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    later = RiskFindingHistory(
+        risk_finding=finding,
+        previous_status="Accepted",
+        new_status="Resolved",
+        previous_suggested_action=None,
+        new_suggested_action="Review the clause.",
+        actor_id="reviewer-2",
+        changed_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+    )
+    session.add_all([contract, earlier, later])
+    session.commit()
+    session.expire(finding, ["history_records"])
+
+    assert finding.history_records == [earlier, later]
+
+
+def test_contract_deletion_is_blocked_when_risk_has_audit_history(session):
+    """Deleting a contract cannot cascade-delete audited findings or history."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract)
+    history = RiskFindingHistory(
+        risk_finding=finding,
+        previous_status="Open",
+        new_status="Accepted",
+        previous_suggested_action=None,
+        new_suggested_action=None,
+        actor_id="reviewer-1",
+    )
+    session.add_all([contract, history])
+    session.commit()
+    contract_id = contract.id
+    finding_id = finding.id
+    history_id = history.id
+
+    session.delete(contract)
+    with pytest.raises(IntegrityError):
+        session.commit()
+
+    session.rollback()
+    assert session.get(Contract, contract_id) is not None
+    assert session.get(RiskFinding, finding_id) is not None
+    assert session.get(RiskFindingHistory, history_id) is not None
+
+
+def test_sqlite_restricts_deletion_of_audited_risk(session):
+    """The database FK blocks deleting a finding referenced by history."""
+    contract = Contract(
+        document_name="agreement.pdf",
+        document_type="pdf",
+    )
+    finding = _new_risk_finding(contract)
+    history = RiskFindingHistory(
+        risk_finding=finding,
+        previous_status="Open",
+        new_status="Accepted",
+        previous_suggested_action=None,
+        new_suggested_action=None,
+        actor_id="reviewer-1",
+    )
+    session.add_all([contract, history])
+    session.commit()
+    finding_id = finding.id
+    history_id = history.id
+
+    with pytest.raises(IntegrityError):
+        session.execute(
+            delete(RiskFinding).where(RiskFinding.id == finding_id)
+        )
+        session.commit()
+
+    session.rollback()
+    assert session.get(RiskFinding, finding_id) is not None
+    assert session.get(RiskFindingHistory, history_id) is not None
+
+
+def test_sqlite_foreign_keys_are_enabled_on_application_connections():
+    """Every newly opened application SQLite connection enforces foreign keys."""
+    with application_engine.connect() as first_connection:
+        with application_engine.connect() as second_connection:
+            assert (
+                first_connection.exec_driver_sql(
+                    "PRAGMA foreign_keys"
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                second_connection.exec_driver_sql(
+                    "PRAGMA foreign_keys"
+                ).scalar_one()
+                == 1
+            )
+
+
+def test_risk_history_migration_preserves_existing_risk_findings(tmp_path):
+    """The migration creates only the audit table and is safe to rerun."""
+    database_path = tmp_path / "existing_clauseguard.db"
+    engine = create_engine(
+        URL.create("sqlite", database=str(database_path))
+    )
+    Base.metadata.create_all(bind=engine)
+    TestSession = sessionmaker(bind=engine)
+
+    with TestSession() as session:
+        contract = Contract(
+            document_name="existing.pdf",
+            document_type="pdf",
+        )
+        finding = _new_risk_finding(contract)
+        session.add(contract)
+        session.commit()
+        finding_id = finding.id
+
+    RiskFindingHistory.__table__.drop(bind=engine)
+
+    assert migrate_add_risk_history(database_path) is True
+    assert migrate_add_risk_history(database_path) is True
+
+    with sqlite3.connect(str(database_path)) as connection:
+        foreign_key = connection.execute(
+            "PRAGMA foreign_key_list(risk_finding_history)"
+        ).fetchone()
+        assert foreign_key[2:5] == (
+            "risk_findings",
+            "risk_id",
+            "id",
+        )
+        assert foreign_key[6] == "RESTRICT"
+
+    with TestSession() as session:
+        saved_finding = session.get(RiskFinding, finding_id)
+        assert saved_finding is not None
+        assert saved_finding.risk_title == "Late payment risk"
+        assert saved_finding.history_records == []
+
+    engine.dispose()

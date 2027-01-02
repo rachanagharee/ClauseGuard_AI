@@ -2,18 +2,20 @@
 
 from typing import Literal, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.api_schemas import (
     RiskAnalysisResponse,
     RiskFindingResponse,
+    RiskHistoryResponse,
     RiskListResponse,
     RiskUpdateRequest,
 )
 from backend.risk_detector import analyze_contract_risks
 from database.db import SessionLocal
-from database.models import Contract, RiskFinding
+from database.models import Contract, RiskFinding, RiskFindingHistory
 
 
 router = APIRouter()
@@ -85,6 +87,7 @@ def list_contract_risks(
 def update_risk(
     risk_id: int,
     updates: RiskUpdateRequest,
+    actor_id: str = Header(default="anonymous", alias="X-Actor-ID"),
 ) -> RiskFindingResponse:
     """Update a finding's status and/or suggested action."""
     session = SessionLocal()
@@ -96,13 +99,72 @@ def update_risk(
                 detail=f"Risk finding with ID {risk_id} does not exist.",
             )
 
-        if updates.status is not None:
-            finding.status = updates.status
-        if "suggested_action" in updates.model_fields_set:
-            finding.suggested_action = updates.suggested_action
+        previous_status = finding.status
+        previous_suggested_action = finding.suggested_action
+        new_status = (
+            updates.status if updates.status is not None else previous_status
+        )
+        new_suggested_action = (
+            updates.suggested_action
+            if "suggested_action" in updates.model_fields_set
+            else previous_suggested_action
+        )
 
-        session.commit()
-        session.refresh(finding)
+        if (
+            new_status != previous_status
+            or new_suggested_action != previous_suggested_action
+        ):
+            finding.status = new_status
+            finding.suggested_action = new_suggested_action
+            session.add(
+                RiskFindingHistory(
+                    risk_id=finding.id,
+                    previous_status=previous_status,
+                    new_status=new_status,
+                    previous_suggested_action=previous_suggested_action,
+                    new_suggested_action=new_suggested_action,
+                    actor_id=actor_id,
+                )
+            )
+            try:
+                session.commit()
+            except SQLAlchemyError:
+                session.rollback()
+                raise
+            session.refresh(finding)
+
         return RiskFindingResponse.model_validate(finding)
+    finally:
+        session.close()
+
+
+@router.get(
+    "/api/risks/{risk_id}/history",
+    response_model=RiskHistoryResponse,
+)
+def list_risk_history(risk_id: int) -> RiskHistoryResponse:
+    """Return all audit entries for a risk in chronological order."""
+    session = SessionLocal()
+    try:
+        if session.get(RiskFinding, risk_id) is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Risk finding with ID {risk_id} does not exist.",
+            )
+
+        statement = (
+            select(RiskFindingHistory)
+            .where(RiskFindingHistory.risk_id == risk_id)
+            .order_by(
+                RiskFindingHistory.changed_at.asc(),
+                RiskFindingHistory.id.asc(),
+            )
+        )
+        history = session.scalars(statement).all()
+        return RiskHistoryResponse(
+            risk_id=risk_id,
+            total_changes=len(history),
+            history=history,
+        )
     finally:
         session.close()
