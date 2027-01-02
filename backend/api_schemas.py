@@ -33,3 +33,11 @@ class RiskAnalysisResponse(BaseModel):
     contract_id: int
     total_risks: int
     findings: list[RiskFindingResponse]
+
+
+class RiskListResponse(BaseModel):
+    """Summary and saved findings returned when listing contract risks."""
+
+    contract_id: int
+    total_risks: int
+    findings: list[RiskFindingResponse]
